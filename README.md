@@ -2,6 +2,8 @@
 
 An offline-first Progressive Web App (PWA) PDF scanner designed for **GitHub Pages** and **Chromium browsers (Chrome 132+ on Android)** using the **File System Access API** (`showDirectoryPicker()`). PDFs are saved directly inside your chosen device folder and subfolders rather than bloating browser storage.
 
+_(Recommended: Install the PWA through updated Chrome Browser for better Support)_
+
 ## Key Features & Usage
 
 1. **One-Time Folder Mapping & Persistence**
