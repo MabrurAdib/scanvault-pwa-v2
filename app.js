@@ -9,27 +9,32 @@ const DEFAULT_SETTINGS = {
   darkMode: true,
   viewerDark: true,
   thumbnails: false,
-  autoEdge: true,
-  jpegQuality: 0.82,
-  sortOrder: {} // path -> [names]
+  jpegQuality: 0.92,
+  sortOrder: {}
 };
 
 const state = {
   settings: { ...DEFAULT_SETTINGS },
   rootHandle: null,
-  pathStack: [], // [{ name, handle }]
+  pathStack: [],
   entries: [],
   selectedNames: new Set(),
   selectMode: false,
   activeMenuEntry: null,
-  viewerFile: null,
-  cameraStream: null,
-  edgeRafId: null,
-  capturedPages: [], // [{ dataUrl, blob }]
+  // Scan session (native camera)
+  capturedPages: [], // [{ dataUrl }]
   activePageIndex: -1,
-  cropSourceDataUrl: null,
+  retakeMode: false,
+  // Cropper
+  cropImg: null,
   cropCorners: [],
-  draggingCornerIdx: -1
+  draggingCornerIdx: -1,
+  // PDF viewer
+  viewerFile: null,
+  viewerPdf: null,
+  viewerZoom: 1.0,
+  viewerMatches: [],
+  viewerMatchIdx: -1
 };
 
 const $ = (id) => document.getElementById(id);
@@ -41,6 +46,43 @@ function toast(msg, ms = 2400) {
   clearTimeout(toast._t);
   toast._t = setTimeout(() => { el.style.display = 'none'; }, ms);
 }
+
+// --- Hardware Back Button / Browser History Management ---
+function pushModalState(modalName) {
+  history.pushState({ modal: modalName }, '');
+}
+
+window.addEventListener('popstate', () => {
+  // Close top-most open modal instead of exiting the app
+  if ($('cropModal').style.display !== 'none') {
+    $('cropModal').style.display = 'none';
+    return;
+  }
+  if ($('viewerModal').style.display !== 'none') {
+    closeViewerInternal();
+    return;
+  }
+  if ($('settingsModal').style.display !== 'none') {
+    $('settingsModal').style.display = 'none';
+    return;
+  }
+  if ($('scanSessionModal').style.display !== 'none') {
+    $('scanSessionModal').style.display = 'none';
+    return;
+  }
+  if ($('itemMenuModal').style.display !== 'none') {
+    $('itemMenuModal').style.display = 'none';
+    return;
+  }
+  if ($('folderDeleteModal').style.display !== 'none') {
+    $('folderDeleteModal').style.display = 'none';
+    return;
+  }
+  if (state.pathStack.length > 1) {
+    state.pathStack.pop();
+    refreshEntries($('searchInput').value);
+  }
+});
 
 // --- IndexedDB for FileSystemDirectoryHandle persistence ---
 function openHandleDB() {
@@ -95,7 +137,6 @@ function applyTheme() {
   $('settingsDarkMode').checked = state.settings.darkMode;
   $('settingsViewerDark').checked = state.settings.viewerDark;
   $('settingsThumbnails').checked = state.settings.thumbnails;
-  $('settingsAutoEdge').checked = state.settings.autoEdge;
   $('settingsQuality').value = state.settings.jpegQuality;
 }
 
@@ -126,7 +167,6 @@ async function pickRootFolder() {
     state.pathStack = [{ name: handle.name, handle }];
     await saveRootHandle(handle);
     $('permissionBanner').style.display = 'none';
-    $('fabMenu').style.display = 'none';
     await refreshEntries();
     toast(`Linked folder: ${handle.name}`);
   } catch (err) {
@@ -212,7 +252,6 @@ async function refreshEntries(query = '') {
     mainDiv.className = 'entry-main';
     mainDiv.append(iconDiv, metaDiv);
 
-    // Tap & hold batch select
     let pressTimer = null;
     mainDiv.addEventListener('pointerdown', () => {
       pressTimer = setTimeout(() => {
@@ -259,7 +298,7 @@ async function refreshEntries(query = '') {
 
     if (!q) {
       row.addEventListener('dragstart', () => row.classList.add('dragging'));
-      row.addEventListener('dragend', async () => {
+      row.addEventListener('dragend', () => {
         row.classList.remove('dragging');
         const names = [...listEl.querySelectorAll('.entry-row')].map((el) => el.dataset.name);
         state.settings.sortOrder[currentPathKey()] = names;
@@ -310,29 +349,128 @@ function updateBatchBar() {
   $('batchCountText').textContent = `${count} selected`;
 }
 
-// --- Built-in PDF Viewer (PDF.js + Dark/Light doc toggle) ---
+// --- High-DPI PDF Viewer with Selectable Text Layer, Zoom & Find in PDF ---
 async function openPdfViewer(item) {
   const file = await item.handle.getFile();
   state.viewerFile = file;
+  state.viewerZoom = 1.0;
+  state.viewerMatches = [];
+  state.viewerMatchIdx = -1;
   $('viewerTitle').textContent = file.name;
+  $('viewerZoomLabel').textContent = '100%';
+  $('viewerFindBar').style.display = 'none';
+  $('viewerFindInput').value = '';
+  $('viewerFindCount').textContent = '0/0';
+
   const container = $('viewerContainer');
-  container.innerHTML = '<p class="muted">Rendering PDF...</p>';
+  container.innerHTML = '<p class="muted">Rendering high-DPI PDF...</p>';
   container.classList.toggle('doc-dark', state.settings.viewerDark);
   $('viewerModal').style.display = 'flex';
+  pushModalState('viewer');
 
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const pdf = await pdfjsLib.getDocument({ data: bytes }).promise;
+  state.viewerPdf = await pdfjsLib.getDocument({ data: bytes }).promise;
+  await renderPdfPages();
+}
+
+function closeViewerInternal() {
+  $('viewerModal').style.display = 'none';
+  state.viewerPdf = null;
+  state.viewerFile = null;
+}
+
+async function renderPdfPages() {
+  const pdf = state.viewerPdf;
+  if (!pdf) return;
+  const container = $('viewerContainer');
   container.innerHTML = '';
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  const availWidth = Math.max(280, container.clientWidth - 24);
 
   for (let p = 1; p <= pdf.numPages; p++) {
     const page = await pdf.getPage(p);
-    const viewport = page.getViewport({ scale: 1.4 });
+    const baseVp = page.getViewport({ scale: 1 });
+    const cssScale = (availWidth / baseVp.width) * state.viewerZoom;
+    const viewport = page.getViewport({ scale: cssScale });
+
+    const wrap = document.createElement('div');
+    wrap.className = 'pdf-page-wrap';
+    wrap.style.width = `${Math.floor(viewport.width)}px`;
+    wrap.style.height = `${Math.floor(viewport.height)}px`;
+    wrap.style.setProperty('--scale-factor', viewport.scale);
+
+    // High-DPI crisp canvas
     const canvas = document.createElement('canvas');
-    canvas.width = viewport.width;
-    canvas.height = viewport.height;
-    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-    container.appendChild(canvas);
+    canvas.width = Math.floor(viewport.width * dpr);
+    canvas.height = Math.floor(viewport.height * dpr);
+    canvas.style.width = `${Math.floor(viewport.width)}px`;
+    canvas.style.height = `${Math.floor(viewport.height)}px`;
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    wrap.appendChild(canvas);
+
+    // Selectable & searchable text layer
+    const textLayerDiv = document.createElement('div');
+    textLayerDiv.className = 'textLayer';
+    textLayerDiv.style.width = `${Math.floor(viewport.width)}px`;
+    textLayerDiv.style.height = `${Math.floor(viewport.height)}px`;
+    wrap.appendChild(textLayerDiv);
+
+    const textContent = await page.getTextContent();
+    pdfjsLib.renderTextLayer({
+      textContentSource: textContent,
+      container: textLayerDiv,
+      viewport,
+      textDivs: []
+    });
+
+    container.appendChild(wrap);
   }
+
+  // Re-apply active find highlight after zoom/resize
+  const q = $('viewerFindInput').value.trim();
+  if (q) runFindInPdf(q);
+}
+
+function runFindInPdf(rawQuery) {
+  const q = rawQuery.trim().toLowerCase();
+  document.querySelectorAll('.pdf-match, .pdf-match-active').forEach((el) => {
+    el.classList.remove('pdf-match', 'pdf-match-active');
+  });
+  state.viewerMatches = [];
+  state.viewerMatchIdx = -1;
+
+  if (!q) {
+    $('viewerFindCount').textContent = '0/0';
+    return;
+  }
+
+  const spans = $('viewerContainer').querySelectorAll('.textLayer span');
+  spans.forEach((sp) => {
+    if (sp.textContent && sp.textContent.toLowerCase().includes(q)) {
+      sp.classList.add('pdf-match');
+      state.viewerMatches.push(sp);
+    }
+  });
+
+  if (state.viewerMatches.length) {
+    state.viewerMatchIdx = 0;
+    focusMatch(0);
+  } else {
+    $('viewerFindCount').textContent = '0/0';
+  }
+}
+
+function focusMatch(idx) {
+  if (!state.viewerMatches.length) return;
+  document.querySelectorAll('.pdf-match-active').forEach((el) => el.classList.remove('pdf-match-active'));
+  const target = state.viewerMatches[idx];
+  target.classList.add('pdf-match-active');
+  target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+  $('viewerFindCount').textContent = `${idx + 1}/${state.viewerMatches.length}`;
 }
 
 async function renderPdfThumbnail(fileHandle, targetEl) {
@@ -353,107 +491,79 @@ async function renderPdfThumbnail(fileHandle, targetEl) {
   } catch {}
 }
 
-// --- Camera, Auto Edge Overlay & Manual 4-Corner Cropper ---
-async function startCameraSession() {
-  state.capturedPages = [];
-  state.activePageIndex = -1;
-  $('autoEdgeToggle').checked = state.settings.autoEdge;
-  renderCaptureThumbs();
-  $('cameraModal').style.display = 'flex';
-
-  try {
-    state.cameraStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' } },
-      audio: false
-    });
-    const video = $('cameraVideo');
-    video.srcObject = state.cameraStream;
-    await video.play();
-    loopEdgeOverlay();
-  } catch {
-    toast('Camera access unavailable. Use Select From Image.');
-  }
-}
-
-function stopCameraSession() {
-  if (state.edgeRafId) cancelAnimationFrame(state.edgeRafId);
-  if (state.cameraStream) {
-    state.cameraStream.getTracks().forEach((t) => t.stop());
-    state.cameraStream = null;
-  }
-  $('cameraModal').style.display = 'none';
-}
-
-function loopEdgeOverlay() {
-  const video = $('cameraVideo');
-  const canvas = $('edgeOverlayCanvas');
-  const ctx = canvas.getContext('2d');
-  const tick = () => {
-    if (video.readyState >= 2) {
-      canvas.width = video.videoWidth || 640;
-      canvas.height = video.videoHeight || 480;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if ($('autoEdgeToggle').checked) {
-        const padX = canvas.width * 0.08;
-        const padY = canvas.height * 0.1;
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = Math.max(3, canvas.width * 0.006);
-        ctx.strokeRect(padX, padY, canvas.width - padX * 2, canvas.height - padY * 2);
-      }
-    }
-    state.edgeRafId = requestAnimationFrame(tick);
-  };
-  state.edgeRafId = requestAnimationFrame(tick);
-}
-
-function captureFrameToDataUrl() {
-  const video = $('cameraVideo');
-  const c = document.createElement('canvas');
-  const maxW = 1600;
-  const scale = Math.min(1, maxW / (video.videoWidth || 1280));
-  c.width = (video.videoWidth || 1280) * scale;
-  c.height = (video.videoHeight || 720) * scale;
-  c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
-  return c.toDataURL('image/jpeg', state.settings.jpegQuality);
-}
-
-function renderCaptureThumbs() {
-  const box = $('captureThumbs');
+// --- Native Camera Batch Session ---
+function renderScanSession() {
+  const count = state.capturedPages.length;
+  $('scanSessionTitle').textContent = `Scanned Pages (${count})`;
+  const box = $('scanThumbs');
   box.innerHTML = '';
   state.capturedPages.forEach((p, idx) => {
     const img = document.createElement('img');
     img.src = p.dataUrl;
     img.className = 'thumb-item' + (idx === state.activePageIndex ? ' active' : '');
-    img.addEventListener('click', () => { state.activePageIndex = idx; renderCaptureThumbs(); });
+    img.addEventListener('click', () => {
+      state.activePageIndex = idx;
+      renderScanSession();
+    });
     box.appendChild(img);
   });
-  $('captureCounter').textContent = `Pages: ${state.capturedPages.length}`;
+
+  if (state.activePageIndex >= 0 && state.capturedPages[state.activePageIndex]) {
+    $('scanActivePreview').src = state.capturedPages[state.activePageIndex].dataUrl;
+    $('scanActivePreview').style.display = 'block';
+  } else {
+    $('scanActivePreview').style.display = 'none';
+  }
 }
 
+// --- Interactive Draggable 4-Point Cropper ---
 function openCropper(dataUrl) {
-  state.cropSourceDataUrl = dataUrl;
   const img = new Image();
   img.onload = () => {
+    state.cropImg = img;
     const canvas = $('cropCanvas');
     canvas.width = img.width;
     canvas.height = img.height;
-    state.cropCorners = [
-      { x: img.width * 0.08, y: img.height * 0.08 },
-      { x: img.width * 0.92, y: img.height * 0.08 },
-      { x: img.width * 0.92, y: img.height * 0.92 },
-      { x: img.width * 0.08, y: img.height * 0.92 }
-    ];
-    drawCropper(img);
+    resetCropCorners();
+    drawCropper();
     $('cropModal').style.display = 'flex';
+    pushModalState('crop');
   };
   img.src = dataUrl;
 }
 
-function drawCropper(img) {
+function resetCropCorners() {
+  const img = state.cropImg;
+  if (!img) return;
+  const padX = img.width * 0.06;
+  const padY = img.height * 0.06;
+  state.cropCorners = [
+    { x: padX, y: padY },
+    { x: img.width - padX, y: padY },
+    { x: img.width - padX, y: img.height - padY },
+    { x: padX, y: img.height - padY }
+  ];
+}
+
+function drawCropper() {
   const canvas = $('cropCanvas');
+  const img = state.cropImg;
+  if (!img) return;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(img, 0, 0);
+
+  // Subtle dark overlay outside polygon
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.beginPath();
+  ctx.rect(0, 0, canvas.width, canvas.height);
+  state.cropCorners.forEach((pt, i) => (i === 0 ? ctx.moveTo(pt.x, pt.y) : ctx.lineTo(pt.x, pt.y)));
+  ctx.closePath();
+  ctx.fill('evenodd');
+  ctx.restore();
+
+  // Crop border
   ctx.strokeStyle = '#38bdf8';
   ctx.lineWidth = Math.max(4, canvas.width * 0.006);
   ctx.beginPath();
@@ -461,19 +571,68 @@ function drawCropper(img) {
   ctx.closePath();
   ctx.stroke();
 
+  // Big draggable corner handles
+  const r = Math.max(22, canvas.width * 0.032);
   for (const pt of state.cropCorners) {
     ctx.fillStyle = '#38bdf8';
     ctx.beginPath();
-    ctx.arc(pt.x, pt.y, Math.max(14, canvas.width * 0.022), 0, Math.PI * 2);
+    ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = Math.max(3, r * 0.16);
+    ctx.stroke();
   }
 }
 
+function canvasPointFromEvent(canvas, e) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - rect.left) * (canvas.width / rect.width),
+    y: (e.clientY - rect.top) * (canvas.height / rect.height)
+  };
+}
+
+function setupCropperDrag() {
+  const canvas = $('cropCanvas');
+  canvas.addEventListener('pointerdown', (e) => {
+    const pt = canvasPointFromEvent(canvas, e);
+    const hitRadius = Math.max(44, canvas.width * 0.08);
+    let best = -1;
+    let bestDist = Infinity;
+    state.cropCorners.forEach((c, i) => {
+      const d = Math.hypot(c.x - pt.x, c.y - pt.y);
+      if (d < bestDist && d <= hitRadius) {
+        bestDist = d;
+        best = i;
+      }
+    });
+    if (best !== -1) {
+      state.draggingCornerIdx = best;
+      canvas.setPointerCapture(e.pointerId);
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (state.draggingCornerIdx === -1) return;
+    const pt = canvasPointFromEvent(canvas, e);
+    state.cropCorners[state.draggingCornerIdx] = {
+      x: Math.max(0, Math.min(canvas.width, pt.x)),
+      y: Math.max(0, Math.min(canvas.height, pt.y))
+    };
+    drawCropper();
+  });
+
+  const stopDrag = () => { state.draggingCornerIdx = -1; };
+  canvas.addEventListener('pointerup', stopDrag);
+  canvas.addEventListener('pointercancel', stopDrag);
+}
+
+// --- Full-Resolution PDF Generation ---
 async function createPdfFromImages(dataUrls, baseName = 'Scan') {
   const dir = currentDirHandle();
   if (!dir) return toast('Link a folder first.');
   const { jsPDF } = window.jspdf;
-  const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
+  const pdf = new jsPDF({ unit: 'pt', format: 'a4', compress: true });
 
   for (let i = 0; i < dataUrls.length; i++) {
     if (i > 0) pdf.addPage();
@@ -485,7 +644,7 @@ async function createPdfFromImages(dataUrls, baseName = 'Scan') {
     const ratio = Math.min(pageW / img.width, pageH / img.height);
     const w = img.width * ratio;
     const h = img.height * ratio;
-    pdf.addImage(dataUrls[i], 'JPEG', (pageW - w) / 2, (pageH - h) / 2, w, h);
+    pdf.addImage(dataUrls[i], 'JPEG', (pageW - w) / 2, (pageH - h) / 2, w, h, undefined, 'FAST');
   }
 
   const blob = pdf.output('blob');
@@ -499,19 +658,19 @@ async function createPdfFromImages(dataUrls, baseName = 'Scan') {
   toast(`Saved ${fileName}`);
 }
 
-// --- Item Menu, Rename, Move, Delete (Feature 5) ---
+// --- Item Menu, Rename, Delete, Share ---
 function openItemMenu(item) {
   state.activeMenuEntry = item;
   $('itemMenuTitle').textContent = item.name;
   $('menuOpenBtn').style.display = item.kind === 'file' ? 'block' : 'none';
   $('menuShareBtn').style.display = item.kind === 'file' ? 'block' : 'none';
   $('itemMenuModal').style.display = 'flex';
+  pushModalState('menu');
 }
 
 async function deleteFolderWithChoice(folderEntry, recursive) {
   const parentDir = currentDirHandle();
   if (!recursive) {
-    // Move contents up to parentDir before deleting folder
     for await (const [childName, childHandle] of folderEntry.handle.entries()) {
       if (childHandle.kind === 'file') {
         const file = await childHandle.getFile();
@@ -547,6 +706,16 @@ function escapeHtml(s) {
 
 // --- Event Wiring ---
 function bindEvents() {
+  setupCropperDrag();
+
+  // Re-render PDF neatly on phone rotation (landscape/portrait)
+  window.addEventListener('resize', () => {
+    if ($('viewerModal').style.display !== 'none' && state.viewerPdf) {
+      clearTimeout(window._resizePdfT);
+      window._resizePdfT = setTimeout(() => renderPdfPages(), 220);
+    }
+  });
+
   $('linkFolderBtn').addEventListener('click', pickRootFolder);
   $('emptyLinkBtn').addEventListener('click', pickRootFolder);
   $('settingsPickFolderBtn').addEventListener('click', pickRootFolder);
@@ -627,11 +796,95 @@ function bindEvents() {
     btn.addEventListener('click', () => {
       $('fabMenu').style.display = 'none';
       const action = btn.dataset.action;
-      if (action === 'scan') startCameraSession();
+      if (action === 'scan') {
+        state.capturedPages = [];
+        state.activePageIndex = -1;
+        state.retakeMode = false;
+        $('nativeCameraInput').click();
+      }
       if (action === 'images') $('galleryInput').click();
       if (action === 'files') $('filesInput').click();
       if (action === 'import-pdf') $('pdfImportInput').click();
     });
+  });
+
+  // Native Phone Camera result (full original camera quality)
+  $('nativeCameraInput').addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result;
+      if (state.retakeMode && state.activePageIndex >= 0) {
+        state.capturedPages[state.activePageIndex] = { dataUrl };
+      } else {
+        state.capturedPages.push({ dataUrl });
+        state.activePageIndex = state.capturedPages.length - 1;
+      }
+      state.retakeMode = false;
+      renderScanSession();
+      if ($('scanSessionModal').style.display === 'none') {
+        $('scanSessionModal').style.display = 'flex';
+        pushModalState('scan');
+      }
+      openCropper(dataUrl);
+    };
+    reader.readAsDataURL(file);
+  });
+
+  // Scan Session controls
+  $('closeScanSessionBtn').addEventListener('click', () => {
+    history.back();
+  });
+  $('addScanPageBtn').addEventListener('click', () => {
+    state.retakeMode = false;
+    $('nativeCameraInput').click();
+  });
+  $('retakeScanBtn').addEventListener('click', () => {
+    state.retakeMode = true;
+    $('nativeCameraInput').click();
+  });
+  $('cropActiveBtn').addEventListener('click', () => {
+    if (state.activePageIndex >= 0 && state.capturedPages[state.activePageIndex]) {
+      openCropper(state.capturedPages[state.activePageIndex].dataUrl);
+    }
+  });
+  $('deleteScanPageBtn').addEventListener('click', () => {
+    if (state.activePageIndex < 0) return;
+    state.capturedPages.splice(state.activePageIndex, 1);
+    state.activePageIndex = state.capturedPages.length - 1;
+    renderScanSession();
+  });
+  $('doneScanBtn').addEventListener('click', async () => {
+    if (!state.capturedPages.length) return toast('Add at least one page.');
+    const urls = state.capturedPages.map((p) => p.dataUrl);
+    $('scanSessionModal').style.display = 'none';
+    await createPdfFromImages(urls, 'CameraScan');
+  });
+
+  // Cropper controls
+  $('cancelCropBtn').addEventListener('click', () => history.back());
+  $('resetCropBtn').addEventListener('click', () => { resetCropCorners(); drawCropper(); });
+  $('applyCropBtn').addEventListener('click', () => {
+    const img = state.cropImg;
+    if (!img) return;
+    const xs = state.cropCorners.map((c) => c.x);
+    const ys = state.cropCorners.map((c) => c.y);
+    const minX = Math.max(0, Math.min(...xs));
+    const maxX = Math.min(img.width, Math.max(...xs));
+    const minY = Math.max(0, Math.min(...ys));
+    const maxY = Math.min(img.height, Math.max(...ys));
+    const out = document.createElement('canvas');
+    out.width = Math.max(100, Math.round(maxX - minX));
+    out.height = Math.max(100, Math.round(maxY - minY));
+    out.getContext('2d').drawImage(img, minX, minY, out.width, out.height, 0, 0, out.width, out.height);
+    const croppedUrl = out.toDataURL('image/jpeg', state.settings.jpegQuality);
+    if (state.activePageIndex >= 0) {
+      state.capturedPages[state.activePageIndex] = { dataUrl: croppedUrl };
+      renderScanSession();
+    }
+    history.back();
   });
 
   const handleImagePick = async (e) => {
@@ -664,55 +917,8 @@ function bindEvents() {
     toast('Imported PDF(s).');
   });
 
-  // Camera controls
-  $('closeCameraBtn').addEventListener('click', stopCameraSession);
-  $('capturePlusBtn').addEventListener('click', () => {
-    const dataUrl = captureFrameToDataUrl();
-    state.capturedPages.push({ dataUrl });
-    state.activePageIndex = state.capturedPages.length - 1;
-    renderCaptureThumbs();
-    openCropper(dataUrl);
-  });
-  $('retakeBtn').addEventListener('click', () => {
-    const dataUrl = captureFrameToDataUrl();
-    if (state.activePageIndex >= 0) state.capturedPages[state.activePageIndex] = { dataUrl };
-    else { state.capturedPages.push({ dataUrl }); state.activePageIndex = 0; }
-    renderCaptureThumbs();
-    openCropper(dataUrl);
-  });
-  $('deletePageBtn').addEventListener('click', () => {
-    if (state.activePageIndex < 0) return;
-    state.capturedPages.splice(state.activePageIndex, 1);
-    state.activePageIndex = state.capturedPages.length - 1;
-    renderCaptureThumbs();
-  });
-  $('doneCaptureBtn').addEventListener('click', async () => {
-    if (!state.capturedPages.length) return toast('Capture at least one page.');
-    const urls = state.capturedPages.map((p) => p.dataUrl);
-    stopCameraSession();
-    await createPdfFromImages(urls, 'CameraScan');
-  });
-
-  // Cropper apply
-  $('applyCropBtn').addEventListener('click', () => {
-    const src = $('cropCanvas');
-    const [tl, tr, br, bl] = state.cropCorners;
-    const minX = Math.max(0, Math.min(tl.x, bl.x));
-    const maxX = Math.min(src.width, Math.max(tr.x, br.x));
-    const minY = Math.max(0, Math.min(tl.y, tr.y));
-    const maxY = Math.min(src.height, Math.max(bl.y, br.y));
-    const out = document.createElement('canvas');
-    out.width = Math.max(100, maxX - minX);
-    out.height = Math.max(100, maxY - minY);
-    out.getContext('2d').drawImage(src, minX, minY, out.width, out.height, 0, 0, out.width, out.height);
-    const croppedUrl = out.toDataURL('image/jpeg', state.settings.jpegQuality);
-    if (state.activePageIndex >= 0) state.capturedPages[state.activePageIndex] = { dataUrl: croppedUrl };
-    renderCaptureThumbs();
-    $('cropModal').style.display = 'none';
-  });
-
   // Item menu actions
-  $('menuCloseBtn').addEventListener('click', () => ($('itemMenuModal').style.display = 'none'));
+  $('menuCloseBtn').addEventListener('click', () => history.back());
   $('menuOpenBtn').addEventListener('click', () => {
     $('itemMenuModal').style.display = 'none';
     if (state.activeMenuEntry) openPdfViewer(state.activeMenuEntry);
@@ -745,6 +951,7 @@ function bindEvents() {
     if (item.kind === 'directory') {
       $('folderDeleteDesc').textContent = `Folder "${item.name}"`;
       $('folderDeleteModal').style.display = 'flex';
+      pushModalState('folderDelete');
     } else {
       await currentDirHandle().removeEntry(item.name);
       await refreshEntries($('searchInput').value);
@@ -759,28 +966,61 @@ function bindEvents() {
     $('folderDeleteModal').style.display = 'none';
     await deleteFolderWithChoice(state.activeMenuEntry, false);
   });
-  $('cancelFolderDeleteBtn').addEventListener('click', () => ($('folderDeleteModal').style.display = 'none'));
+  $('cancelFolderDeleteBtn').addEventListener('click', () => history.back());
 
-  // Viewer controls
-  $('closeViewerBtn').addEventListener('click', () => ($('viewerModal').style.display = 'none'));
+  // Viewer controls (Back, Zoom, Find in PDF, Dark Mode, Share)
+  $('closeViewerBtn').addEventListener('click', () => history.back());
   $('viewerThemeBtn').addEventListener('click', () => {
     $('viewerContainer').classList.toggle('doc-dark');
   });
   $('viewerShareBtn').addEventListener('click', () => {
     if (state.viewerFile) shareFiles([state.viewerFile]);
   });
+  $('viewerZoomInBtn').addEventListener('click', () => {
+    state.viewerZoom = Math.min(3.0, +(state.viewerZoom + 0.25).toFixed(2));
+    $('viewerZoomLabel').textContent = `${Math.round(state.viewerZoom * 100)}%`;
+    renderPdfPages();
+  });
+  $('viewerZoomOutBtn').addEventListener('click', () => {
+    state.viewerZoom = Math.max(0.5, +(state.viewerZoom - 0.25).toFixed(2));
+    $('viewerZoomLabel').textContent = `${Math.round(state.viewerZoom * 100)}%`;
+    renderPdfPages();
+  });
+  $('viewerFindToggleBtn').addEventListener('click', () => {
+    const bar = $('viewerFindBar');
+    const open = bar.style.display === 'none';
+    bar.style.display = open ? 'flex' : 'none';
+    if (open) $('viewerFindInput').focus();
+    else runFindInPdf('');
+  });
+  $('viewerFindCloseBtn').addEventListener('click', () => {
+    $('viewerFindBar').style.display = 'none';
+    $('viewerFindInput').value = '';
+    runFindInPdf('');
+  });
+  $('viewerFindInput').addEventListener('input', (e) => runFindInPdf(e.target.value));
+  $('viewerFindNextBtn').addEventListener('click', () => {
+    if (!state.viewerMatches.length) return;
+    state.viewerMatchIdx = (state.viewerMatchIdx + 1) % state.viewerMatches.length;
+    focusMatch(state.viewerMatchIdx);
+  });
+  $('viewerFindPrevBtn').addEventListener('click', () => {
+    if (!state.viewerMatches.length) return;
+    state.viewerMatchIdx = (state.viewerMatchIdx - 1 + state.viewerMatches.length) % state.viewerMatches.length;
+    focusMatch(state.viewerMatchIdx);
+  });
 
   // Settings modal & JSON config export/import
   $('openSettingsBtn').addEventListener('click', () => {
     $('settingsFolderStatus').textContent = state.rootHandle ? `Linked: ${state.rootHandle.name}` : 'Not linked';
     $('settingsModal').style.display = 'flex';
+    pushModalState('settings');
   });
-  $('closeSettingsBtn').addEventListener('click', () => ($('settingsModal').style.display = 'none'));
+  $('closeSettingsBtn').addEventListener('click', () => history.back());
   $('settingsDarkMode').addEventListener('change', (e) => { state.settings.darkMode = e.target.checked; saveSettings(); });
   $('settingsViewerDark').addEventListener('change', (e) => { state.settings.viewerDark = e.target.checked; saveSettings(); });
   $('settingsThumbnails').addEventListener('change', (e) => { state.settings.thumbnails = e.target.checked; saveSettings(); refreshEntries($('searchInput').value); });
-  $('settingsAutoEdge').addEventListener('change', (e) => { state.settings.autoEdge = e.target.checked; saveSettings(); });
-  $('settingsQuality').addEventListener('change', (e) => { state.settings.jpegQuality = Number(e.target.value) || 0.82; saveSettings(); });
+  $('settingsQuality').addEventListener('change', (e) => { state.settings.jpegQuality = Math.min(1, Math.max(0.75, Number(e.target.value) || 0.92)); saveSettings(); });
 
   $('exportConfigBtn').addEventListener('click', () => {
     const payload = {

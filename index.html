@@ -2,10 +2,11 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
   <meta name="theme-color" content="#0f172a" />
   <title>ScanVault PWA</title>
   <link rel="manifest" href="./manifest.json" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/pdfjs-dist@4.0.269/web/pdf_viewer.min.css" />
   <link rel="stylesheet" href="./styles.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/4.2.1/jspdf.umd.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@4.0.269/build/pdf.min.mjs" type="module"></script>
@@ -63,7 +64,7 @@
 
   <!-- FAB + Speed Dial Menu -->
   <div class="fab-menu" id="fabMenu" style="display:none;">
-    <button class="fab-item" data-action="scan"><span>📷</span> Scan</button>
+    <button class="fab-item" data-action="scan"><span>📷</span> Scan (Native Camera)</button>
     <button class="fab-item" data-action="images"><span>🖼️</span> Select From Image</button>
     <button class="fab-item" data-action="files"><span>📄</span> Select from Files</button>
     <button class="fab-item" data-action="import-pdf"><span>📥</span> Import PDFs</button>
@@ -71,6 +72,8 @@
   <button class="fab" id="fabBtn" title="Add / Scan">+</button>
 
   <!-- Hidden File Inputs -->
+  <!-- Native Phone Camera (full sensor resolution!) -->
+  <input type="file" id="nativeCameraInput" accept="image/*" capture="environment" hidden />
   <input type="file" id="galleryInput" accept="image/*" multiple hidden />
   <input type="file" id="filesInput" accept="image/*" multiple hidden />
   <input type="file" id="pdfImportInput" accept="application/pdf,.pdf" multiple hidden />
@@ -89,7 +92,7 @@
     </div>
   </div>
 
-  <!-- Folder Delete Mode Modal (Feature 5) -->
+  <!-- Folder Delete Mode Modal -->
   <div class="modal-backdrop" id="folderDeleteModal" style="display:none;">
     <div class="sheet">
       <h3>Delete Folder</h3>
@@ -100,45 +103,33 @@
     </div>
   </div>
 
-  <!-- Move Modal -->
-  <div class="modal-backdrop" id="moveModal" style="display:none;">
-    <div class="sheet">
-      <h3>Move to Folder</h3>
-      <div id="moveFolderList" class="move-list"></div>
-      <button class="sheet-btn cancel" id="cancelMoveBtn">Cancel</button>
+  <!-- Scan Batch Review Modal (replaces buggy in-app camera) -->
+  <div class="fullscreen-modal" id="scanSessionModal" style="display:none;">
+    <div class="viewer-top">
+      <button class="icon-btn" id="closeScanSessionBtn">←</button>
+      <span class="viewer-title" id="scanSessionTitle">Scanned Pages (0)</span>
+      <button class="btn btn-success" id="doneScanBtn">Save PDF</button>
+    </div>
+    <div class="scan-preview-area">
+      <img id="scanActivePreview" alt="Scanned page preview" />
+    </div>
+    <div class="camera-thumbs" id="scanThumbs"></div>
+    <div class="scan-controls">
+      <button class="btn btn-secondary" id="cropActiveBtn">✂️ Crop</button>
+      <button class="btn btn-secondary" id="retakeScanBtn">📷 Retake</button>
+      <button class="btn btn-danger" id="deleteScanPageBtn">🗑️ Delete</button>
+      <button class="btn btn-primary" id="addScanPageBtn">+ Add Page</button>
     </div>
   </div>
 
-  <!-- Camera & Batch Capture Modal -->
-  <div class="fullscreen-modal" id="cameraModal" style="display:none;">
-    <div class="camera-top">
-      <span id="captureCounter">Pages: 0</span>
-      <label class="toggle-chip">
-        <input type="checkbox" id="autoEdgeToggle" checked />
-        <span>Auto Edge</span>
-      </label>
-      <button class="btn btn-ghost" id="closeCameraBtn">Close</button>
-    </div>
-    <div class="camera-stage">
-      <video id="cameraVideo" autoplay playsinline muted></video>
-      <canvas id="edgeOverlayCanvas"></canvas>
-    </div>
-    <div class="camera-thumbs" id="captureThumbs"></div>
-    <div class="camera-controls">
-      <button class="btn btn-secondary" id="retakeBtn">Retake</button>
-      <button class="btn btn-danger" id="deletePageBtn">🗑️ Delete</button>
-      <button class="btn btn-primary" id="capturePlusBtn">+ Capture</button>
-      <button class="btn btn-success" id="doneCaptureBtn">Done → PDF</button>
-    </div>
-  </div>
-
-  <!-- Manual 4-Point Cropper Modal -->
+  <!-- Interactive Draggable 4-Point Cropper Modal -->
   <div class="fullscreen-modal" id="cropModal" style="display:none;">
-    <div class="camera-top">
-      <span>Adjust Corners</span>
+    <div class="viewer-top">
+      <button class="icon-btn" id="cancelCropBtn">←</button>
+      <span class="viewer-title">Drag Corners to Crop</span>
       <div class="row-gap">
-        <button class="btn btn-secondary" id="autoDetectAgainBtn">Auto Detect</button>
-        <button class="btn btn-primary" id="applyCropBtn">Apply Crop</button>
+        <button class="btn btn-secondary" id="resetCropBtn">Reset</button>
+        <button class="btn btn-primary" id="applyCropBtn">Apply</button>
       </div>
     </div>
     <div class="crop-stage">
@@ -146,15 +137,26 @@
     </div>
   </div>
 
-  <!-- Built-in PDF Viewer Modal -->
+  <!-- High-DPI PDF Viewer Modal (Zoom, Rotate/Landscape, Text Select, Find in PDF, Dark Mode) -->
   <div class="fullscreen-modal" id="viewerModal" style="display:none;">
     <div class="viewer-top">
-      <button class="icon-btn" id="closeViewerBtn">←</button>
+      <button class="icon-btn" id="closeViewerBtn" title="Back">←</button>
       <span class="viewer-title" id="viewerTitle">Document.pdf</span>
       <div class="row-gap">
-        <button class="icon-btn" id="viewerThemeBtn" title="Toggle Doc Light/Dark">🌓</button>
-        <button class="icon-btn" id="viewerShareBtn" title="Share PDF">📤</button>
+        <button class="icon-btn small" id="viewerFindToggleBtn" title="Find text in PDF">🔍</button>
+        <button class="icon-btn small" id="viewerZoomOutBtn" title="Zoom out">−</button>
+        <span class="zoom-label" id="viewerZoomLabel">100%</span>
+        <button class="icon-btn small" id="viewerZoomInBtn" title="Zoom in">+</button>
+        <button class="icon-btn small" id="viewerThemeBtn" title="Toggle Doc Light/Dark">🌓</button>
+        <button class="icon-btn small" id="viewerShareBtn" title="Share PDF">📤</button>
       </div>
+    </div>
+    <div class="viewer-find-bar" id="viewerFindBar" style="display:none;">
+      <input type="search" id="viewerFindInput" placeholder="Find text in PDF..." autocomplete="off" />
+      <button class="icon-btn small" id="viewerFindPrevBtn" title="Previous match">↑</button>
+      <button class="icon-btn small" id="viewerFindNextBtn" title="Next match">↓</button>
+      <span class="find-count" id="viewerFindCount">0/0</span>
+      <button class="icon-btn small" id="viewerFindCloseBtn" title="Close search">✕</button>
     </div>
     <div class="viewer-body" id="viewerContainer"></div>
   </div>
@@ -170,6 +172,7 @@
       <div class="setting-card">
         <h3>Storage Folder Mapping</h3>
         <p class="muted" id="settingsFolderStatus">Not linked</p>
+        <p class="muted">Note: Android Chrome resets folder write permission after the browser is fully closed. Keeping the PWA open in recents retains access; otherwise tap Reconnect once.</p>
         <div class="row-gap">
           <button class="btn btn-primary" id="settingsPickFolderBtn">Choose / Change Folder</button>
           <button class="btn btn-secondary" id="settingsReconnectBtn">Reconnect</button>
@@ -177,7 +180,7 @@
       </div>
 
       <div class="setting-card">
-        <h3>Display & Performance</h3>
+        <h3>Display & Scan Quality</h3>
         <label class="setting-row">
           <span>Dark App Theme</span>
           <input type="checkbox" id="settingsDarkMode" checked />
@@ -191,18 +194,14 @@
           <input type="checkbox" id="settingsThumbnails" />
         </label>
         <label class="setting-row">
-          <span>Auto Edge Detection Default</span>
-          <input type="checkbox" id="settingsAutoEdge" checked />
-        </label>
-        <label class="setting-row">
-          <span>Scan JPEG Quality (0.5 - 0.95)</span>
-          <input type="number" id="settingsQuality" min="0.5" max="0.95" step="0.05" value="0.82" />
+          <span>Scan JPEG Quality (0.75 - 1.0, higher = sharper text)</span>
+          <input type="number" id="settingsQuality" min="0.75" max="1.0" step="0.05" value="0.92" />
         </label>
       </div>
 
       <div class="setting-card">
         <h3>Config & Mapping Backup</h3>
-        <p class="muted">Export or import app settings, custom ordering, and folder-mapping metadata as JSON.</p>
+        <p class="muted">Export or import app settings and custom ordering as JSON.</p>
         <div class="row-gap">
           <button class="btn btn-secondary" id="exportConfigBtn">Export JSON</button>
           <button class="btn btn-secondary" id="importConfigBtn">Import JSON</button>

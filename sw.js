@@ -1,4 +1,4 @@
-const CACHE_NAME = 'scanvault-pwa-v3';
+const CACHE_NAME = 'scanvault-pwa-v4';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -29,7 +29,6 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
 
-  // Cache-first for same-origin and trusted CDN libraries (jsPDF / PDF.js)
   const isTrustedCdn =
     url.hostname.includes('cdnjs.cloudflare.com') ||
     url.hostname.includes('cdn.jsdelivr.net');
