@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>ScanVault PWA</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/4.2.1/jspdf.umd.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@4.0.269/build/pdf.min.mjs" type="module"></script>
+</head>
+<body>
+  <!-- Top App Bar -->
+  <header class="topbar" id="mainTopbar">
+    <div class="topbar-left">
+      <button class="icon-btn" id="backFolderBtn" title="Back" style="display:none;">←</button>
+      <div>
+        <h1 id="headerTitle">ScanVault</h1>
+        <div class="subtitle" id="breadcrumbBar">/ (No folder linked)</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button class="icon-btn" id="selectModeBtn" title="Batch Select">☑</button>
+      <button class="icon-btn" id="newFolderBtn" title="New Subfolder">📁+</button>
+      <button class="icon-btn" id="themeToggleBtn" title="Toggle Theme">☀️</button>
+      <button class="icon-btn" id="openSettingsBtn" title="Settings">⚙️</button>
+    </div>
+  </header>
+
+  <!-- Batch Selection Bar -->
+  <div class="batch-bar" id="batchBar" style="display:none;">
+    <span id="batchCountText">0 selected</span>
+    <div class="batch-actions">
+      <button class="btn btn-secondary" id="batchShareBtn">Share</button>
+      <button class="btn btn-danger" id="batchDeleteBtn">Delete</button>
+      <button class="btn btn-ghost" id="batchCancelBtn">Cancel</button>
+    </div>
+  </div>
+
+  <!-- Permission / Folder Link Banner -->
+  <section class="banner" id="permissionBanner" style="display:none;">
+    <div id="permissionText">Link a root folder on your device to save and organize PDFs.</div>
+    <div class="banner-actions">
+      <button class="btn btn-primary" id="linkFolderBtn">Select Folder</button>
+      <button class="btn btn-secondary" id="reconnectFolderBtn" style="display:none;">Reconnect Access</button>
+    </div>
+  </section>
+
+  <!-- Search Bar -->
+  <div class="search-wrap">
+    <input type="search" id="searchInput" placeholder="Search PDFs and folders (recursive)..." autocomplete="off" />
+    <button class="icon-btn small" id="clearSearchBtn" title="Clear search" style="display:none;">✕</button>
+  </div>
+
+  <!-- Main File & Folder List -->
+  <main class="content" id="explorerList">
+    <div class="empty-state" id="emptyState">
+      <p>No folder linked yet or folder is empty.</p>
+      <button class="btn btn-primary" id="emptyLinkBtn">Choose Storage Folder</button>
+    </div>
+  </main>
+
+  <!-- FAB + Speed Dial Menu -->
+  <div class="fab-menu" id="fabMenu" style="display:none;">
+    <button class="fab-item" data-action="scan"><span>📷</span> Scan</button>
+    <button class="fab-item" data-action="images"><span>🖼️</span> Select From Image</button>
+    <button class="fab-item" data-action="files"><span>📄</span> Select from Files</button>
+    <button class="fab-item" data-action="import-pdf"><span>📥</span> Import PDFs</button>
+  </div>
+  <button class="fab" id="fabBtn" title="Add / Scan">+</button>
+
+  <!-- Hidden File Inputs -->
+  <input type="file" id="galleryInput" accept="image/*" multiple hidden />
+  <input type="file" id="filesInput" accept="image/*" multiple hidden />
+  <input type="file" id="pdfImportInput" accept="application/pdf,.pdf" multiple hidden />
+  <input type="file" id="settingsImportInput" accept="application/json,.json" hidden />
+
+  <!-- Item Context / 3-Dot Menu Modal -->
+  <div class="modal-backdrop" id="itemMenuModal" style="display:none;">
+    <div class="sheet">
+      <h3 id="itemMenuTitle">Options</h3>
+      <button class="sheet-btn" id="menuOpenBtn">📖 Open</button>
+      <button class="sheet-btn" id="menuRenameBtn">✏️ Rename</button>
+      <button class="sheet-btn" id="menuMoveBtn">📂 Move to Folder</button>
+      <button class="sheet-btn" id="menuShareBtn">📤 Share</button>
+      <button class="sheet-btn danger" id="menuDeleteBtn">🗑️ Delete</button>
+      <button class="sheet-btn cancel" id="menuCloseBtn">Cancel</button>
+    </div>
+  </div>
+
+  <!-- Folder Delete Mode Modal (Feature 5) -->
+  <div class="modal-backdrop" id="folderDeleteModal" style="display:none;">
+    <div class="sheet">
+      <h3>Delete Folder</h3>
+      <p id="folderDeleteDesc" class="muted"></p>
+      <button class="sheet-btn danger" id="deleteFolderRecursiveBtn">🗑️ Delete folder AND all files/subfolders inside</button>
+      <button class="sheet-btn" id="deleteFolderKeepBtn">📂 Delete folder ONLY (move contents up)</button>
+      <button class="sheet-btn cancel" id="cancelFolderDeleteBtn">Cancel</button>
+    </div>
+  </div>
+
+  <!-- Move Modal -->
+  <div class="modal-backdrop" id="moveModal" style="display:none;">
+    <div class="sheet">
+      <h3>Move to Folder</h3>
+      <div id="moveFolderList" class="move-list"></div>
+      <button class="sheet-btn cancel" id="cancelMoveBtn">Cancel</button>
+    </div>
+  </div>
+
+  <!-- Camera & Batch Capture Modal -->
+  <div class="fullscreen-modal" id="cameraModal" style="display:none;">
+    <div class="camera-top">
+      <span id="captureCounter">Pages: 0</span>
+      <label class="toggle-chip">
+        <input type="checkbox" id="autoEdgeToggle" checked />
+        <span>Auto Edge</span>
+      </label>
+      <button class="btn btn-ghost" id="closeCameraBtn">Close</button>
+    </div>
+    <div class="camera-stage">
+      <video id="cameraVideo" autoplay playsinline muted></video>
+      <canvas id="edgeOverlayCanvas"></canvas>
+    </div>
+    <div class="camera-thumbs" id="captureThumbs"></div>
+    <div class="camera-controls">
+      <button class="btn btn-secondary" id="retakeBtn">Retake</button>
+      <button class="btn btn-danger" id="deletePageBtn">🗑️ Delete</button>
+      <button class="btn btn-primary" id="capturePlusBtn">+ Capture</button>
+      <button class="btn btn-success" id="doneCaptureBtn">Done → PDF</button>
+    </div>
+  </div>
+
+  <!-- Manual 4-Point Cropper Modal -->
+  <div class="fullscreen-modal" id="cropModal" style="display:none;">
+    <div class="camera-top">
+      <span>Adjust Corners</span>
+      <div class="row-gap">
+        <button class="btn btn-secondary" id="autoDetectAgainBtn">Auto Detect</button>
+        <button class="btn btn-primary" id="applyCropBtn">Apply Crop</button>
+      </div>
+    </div>
+    <div class="crop-stage">
+      <canvas id="cropCanvas"></canvas>
+    </div>
+  </div>
+
+  <!-- Built-in PDF Viewer Modal -->
+  <div class="fullscreen-modal" id="viewerModal" style="display:none;">
+    <div class="viewer-top">
+      <button class="icon-btn" id="closeViewerBtn">←</button>
+      <span class="viewer-title" id="viewerTitle">Document.pdf</span>
+      <div class="row-gap">
+        <button class="icon-btn" id="viewerThemeBtn" title="Toggle Doc Light/Dark">🌓</button>
+        <button class="icon-btn" id="viewerShareBtn" title="Share PDF">📤</button>
+      </div>
+    </div>
+    <div class="viewer-body" id="viewerContainer"></div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="fullscreen-modal" id="settingsModal" style="display:none;">
+    <div class="viewer-top">
+      <button class="icon-btn" id="closeSettingsBtn">←</button>
+      <span class="viewer-title">Settings & Backup</span>
+      <span></span>
+    </div>
+    <div class="settings-body">
+      <div class="setting-card">
+        <h3>Storage Folder Mapping</h3>
+        <p class="muted" id="settingsFolderStatus">Not linked</p>
+        <div class="row-gap">
+          <button class="btn btn-primary" id="settingsPickFolderBtn">Choose / Change Folder</button>
+          <button class="btn btn-secondary" id="settingsReconnectBtn">Reconnect</button>
+        </div>
+      </div>
+
+      <div class="setting-card">
+        <h3>Display & Performance</h3>
+        <label class="setting-row">
+          <span>Dark App Theme</span>
+          <input type="checkbox" id="settingsDarkMode" checked />
+        </label>
+        <label class="setting-row">
+          <span>Default Viewer Dark Mode</span>
+          <input type="checkbox" id="settingsViewerDark" checked />
+        </label>
+        <label class="setting-row">
+          <span>Generate Thumbnails (Off = Fast PDF Icons)</span>
+          <input type="checkbox" id="settingsThumbnails" />
+        </label>
+        <label class="setting-row">
+          <span>Auto Edge Detection Default</span>
+          <input type="checkbox" id="settingsAutoEdge" checked />
+        </label>
+        <label class="setting-row">
+          <span>Scan JPEG Quality (0.5 - 0.95)</span>
+          <input type="number" id="settingsQuality" min="0.5" max="0.95" step="0.05" value="0.82" />
+        </label>
+      </div>
+
+      <div class="setting-card">
+        <h3>Config & Mapping Backup</h3>
+        <p class="muted">Export or import app settings, custom ordering, and folder-mapping metadata as JSON.</p>
+        <div class="row-gap">
+          <button class="btn btn-secondary" id="exportConfigBtn">Export JSON</button>
+          <button class="btn btn-secondary" id="importConfigBtn">Import JSON</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" style="display:none;"></div>
+
+  <script src="./app.js" type="module"></script>
+</body>
+</html>

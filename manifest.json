@@ -1,0 +1,25 @@
+{
+  "name": "ScanVault PWA",
+  "short_name": "ScanVault",
+  "description": "Offline-first PWA PDF Scanner with File System Access folder mapping, auto/manual edge cropper, batch capture, and built-in dark-mode PDF viewer.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
